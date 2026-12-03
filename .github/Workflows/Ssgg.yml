@@ -1,0 +1,205 @@
+name: Inspecter la ligne musique (lecture seule)
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Lien direct de l'IPA ou de l'APK (Dropbox, MediaFire...)"
+        required: false
+        default: ""
+      release_tag:
+        description: "Tag d'une Release de ce depot qui contient l'IPA/APK (a la place du lien)"
+        required: false
+        default: ""
+      motif:
+        description: "Mots a chercher dans les noms d'objets (regex)"
+        required: false
+        default: "music|musique|sound|audio"
+permissions:
+  contents: read
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Recuperer l'IPA / APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NEW_URL: ${{ inputs.ipa_url }}
+          NEW_TAG: ${{ inputs.release_tag }}
+        run: |
+          fetch() {
+            URL="$1"; TAG="$2"; OUT="$3"
+            if [ -n "$TAG" ]; then
+              rm -rf "dl_$OUT"; mkdir "dl_$OUT"
+              gh release download "$TAG" --repo "$REPO" --pattern '*.ipa' --pattern '*.apk' --dir "dl_$OUT"
+              F=$(ls dl_$OUT/* | head -1); mv "$F" "$OUT"
+            else
+              case "$URL" in
+                *dropbox.com*) URL=$(echo "$URL" | sed -E 's/[?&]dl=0//; s/[?&]raw=1//'); case "$URL" in *\?*) URL="$URL&dl=1";; *) URL="$URL?dl=1";; esac ;;
+                *mediafire.com/*)
+                  echo "MediaFire detecte : recherche du lien direct"
+                  curl -sL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36" "$URL" -o page.html
+                  D=$(grep -oE 'data-scrambled-url="[^"]+"' page.html | head -1 | sed -E 's/.*="([^"]+)"/\1/' | base64 -d 2>/dev/null || true)
+                  [ -z "$D" ] && D=$(grep -oE 'https://download[0-9]*\.mediafire\.com/[^"'"'"' <>]+' page.html | head -1)
+                  if [ -z "$D" ]; then echo "Lien MediaFire non resolu. Utilise une Release GitHub ou Dropbox."; head -c 400 page.html; echo; exit 1; fi
+                  URL="$D" ;;
+              esac
+              echo "Telechargement ($OUT) depuis : ${URL%%\?*}"
+              curl -L --fail -A "Mozilla/5.0" -o "$OUT" "$URL"
+            fi
+            ls -la "$OUT"
+            if [ "$(head -c 2 "$OUT")" != "PK" ]; then echo "ERREUR : $OUT n'est pas un IPA/APK (pas un zip)."; exit 1; fi
+          }
+          if [ -z "$NEW_URL" ] && [ -z "$NEW_TAG" ]; then echo "Renseigne ipa_url ou release_tag"; exit 1; fi
+          fetch "$NEW_URL" "$NEW_TAG" game.bin
+      - name: Inspecter
+        env:
+          PATTERN: ${{ inputs.motif }}
+        run: |
+          pip install UnityPy
+          cat > inspect_music.py <<'PYEOF'
+          import os, re, sys, zipfile, struct
+          PAT = re.compile(os.environ.get('PATTERN') or r'music|musique|sound|audio', re.I)
+          MAX_MATCHES = 30
+          def i32(b, p):
+              return struct.unpack_from('<i', b, p)[0]
+          def i64(b, p):
+              return struct.unpack_from('<q', b, p)[0]
+          OUT = open('inspect_report.txt', 'w')
+          def log(*a):
+              s = ' '.join(str(x) for x in a)
+              print(s)
+              OUT.write(s + '\n')
+          def strings(b):
+              return [m.group().decode('ascii', 'replace') for m in re.finditer(rb'[ -~]{4,}', b)][:12]
+          def tparse(b):
+              n = i32(b, 52)
+              if n < 0 or n > 5000 or len(b) < 56 + 12 * n + 12:
+                  return None
+              kids = [struct.unpack_from('<iq', b, 56 + 12 * k) for k in range(n)]
+              father = struct.unpack_from('<iq', b, 56 + 12 * n)
+              return kids, father
+          TOTAL = [0]
+          def scan(env, label):
+              sfs = [a for a in (getattr(env, 'assets', None) or []) if hasattr(a, 'objects')]
+              if not sfs and getattr(env, 'file', None) is not None and hasattr(env.file, 'objects'):
+                  sfs = [env.file]
+              for af in sfs:
+                  objs = af.objects
+                  fname = '%s :: %s' % (label, getattr(af, 'name', '') or '')
+                  def gname(pid):
+                      try:
+                          return objs[pid].peek_name()
+                      except Exception:
+                          return '?'
+                  def go_comps(go_pid):
+                      b = objs[go_pid].get_raw_data()
+                      n = i32(b, 0)
+                      return [struct.unpack_from('<iq', b, 4 + 12 * k) for k in range(n)]
+                  def describe(go_pid, depth, indent):
+                      pad = ' ' * indent
+                      log(pad + 'GO "%s" (id %d)' % (gname(go_pid), go_pid))
+                      tpid = None
+                      for f, pid in go_comps(go_pid):
+                          if f != 0 or pid not in objs:
+                              log(pad + '  composant externe', f, pid)
+                              continue
+                          o = objs[pid]
+                          tn = o.type.name
+                          if tn in ('Transform', 'RectTransform'):
+                              tpid = pid
+                              log(pad + '  ' + tn)
+                          elif tn == 'MonoBehaviour':
+                              rb = o.get_raw_data()
+                              sf, sp = struct.unpack_from('<iq', rb, 16)
+                              cls = '?'
+                              if sf == 0 and sp in objs:
+                                  try:
+                                      cls = objs[sp].read().m_ClassName
+                                  except Exception:
+                                      cls = '?(id %d)' % sp
+                              else:
+                                  cls = 'script externe (%d,%d)' % (sf, sp)
+                              log(pad + '  MonoBehaviour classe=%s taille=%d id=%d' % (cls, len(rb), pid))
+                              log(pad + '    textes: %s' % strings(rb[28:]))
+                              log(pad + '    hex: %s' % rb[:96].hex())
+                          else:
+                              log(pad + '  ' + tn)
+                      if tpid is not None and depth > 0:
+                          t = tparse(objs[tpid].get_raw_data())
+                          if t:
+                              for f, pid in t[0]:
+                                  if f == 0 and pid in objs:
+                                      describe(i64(objs[pid].get_raw_data(), 4), depth - 1, indent + 4)
+                  for pid, o in list(objs.items()):
+                      if TOTAL[0] >= MAX_MATCHES:
+                          return
+                      if o.type.name != 'GameObject':
+                          continue
+                      try:
+                          nm = o.peek_name()
+                      except Exception:
+                          continue
+                      if not PAT.search(nm or ''):
+                          continue
+                      TOTAL[0] += 1
+                      log('=' * 70)
+                      log('TROUVE dans', fname)
+                      describe(pid, 2, 0)
+                      tr = [p for f, p in go_comps(pid) if f == 0 and p in objs and objs[p].type.name in ('Transform', 'RectTransform')]
+                      if tr:
+                          t = tparse(objs[tr[0]].get_raw_data())
+                          if t and t[1][1] in objs:
+                              pb = objs[t[1][1]].get_raw_data()
+                              tp = tparse(pb)
+                              pg = i64(pb, 4)
+                              sib = [gname(i64(objs[p].get_raw_data(), 4)) for f, p in (tp[0] if tp else []) if f == 0 and p in objs]
+                              log('  PARENT : "%s" (id %d) ; enfants du parent : %s' % (gname(pg), pg, sib))
+          def main():
+              import UnityPy
+              z = zipfile.ZipFile('game.bin')
+              names = z.namelist()
+              plist = [n for n in names if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)]
+              if plist:
+                  base = plist[0][:-len('Info.plist')] + 'Data/'
+              elif 'AndroidManifest.xml' in names:
+                  base = 'assets/bin/Data/'
+              else:
+                  sys.exit('ERREUR : ni IPA ni APK')
+              log('base :', base, '| motif :', PAT.pattern)
+              os.makedirs('tm', exist_ok=True)
+              for info in z.infolist():
+                  n = info.filename
+                  if not n.startswith(base) or n.endswith('/'):
+                      continue
+                  rel = n[len(base):]
+                  if '/' in rel or info.file_size < 1024 or info.file_size > 600 * 1024 * 1024:
+                      continue
+                  if rel.endswith(('.so', '.json', '.dat', '.txt', '.xml', '.resS', '.resource')):
+                      continue
+                  data = z.read(info)
+                  is_bundle = rel.endswith('.unity3d') or data[:7] == b'UnityFS'
+                  if not is_bundle and not PAT.search(data.decode('latin-1')):
+                      continue
+                  p = os.path.join('tm', rel)
+                  open(p, 'wb').write(data)
+                  try:
+                      env = UnityPy.load(p)
+                      scan(env, rel)
+                  except Exception as e:
+                      log('(illisible : %s : %r)' % (rel, e))
+                  os.remove(p)
+                  if TOTAL[0] >= MAX_MATCHES:
+                      break
+              log('=' * 70)
+              log('%d objet(s) trouve(s).' % TOTAL[0])
+              OUT.close()
+          if __name__ == '__main__':
+              main()
+          PYEOF
+          python3 inspect_music.py
+      - uses: actions/upload-artifact@v5
+        with:
+          name: inspect-report
+          path: inspect_report.txt
